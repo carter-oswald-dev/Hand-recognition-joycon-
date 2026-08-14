@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hand Sign CNN Trainer</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 720px;
+    margin: 40px auto;
+    padding: 0 20px;
+    background: #111;
+    color: #eee;
+  }
+  h1 { font-size: 1.4em; margin-bottom: 4px; }
+  .subtitle { color: #888; margin-bottom: 24px; font-size: 0.9em; }
+  .panel {
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+  }
+  label { display: block; margin: 10px 0 4px; font-size: 0.85em; color: #aaa; }
+  input[type=number] {
+    background: #222; border: 1px solid #444; color: #eee;
+    padding: 6px 8px; border-radius: 4px; width: 100px;
+  }
+  .row { display: flex; gap: 20px; flex-wrap: wrap; }
+  button {
+    background: #3a7bd5; color: white; border: none;
+    padding: 10px 20px; border-radius: 6px; font-size: 0.95em;
+    cursor: pointer; margin-top: 16px;
+  }
+  button:disabled { background: #444; cursor: not-allowed; }
+  #status { margin-top: 10px; font-size: 0.9em; color: #9cdcfe; min-height: 1.2em; }
+  #datasetInfo { font-size: 0.85em; color: #999; margin-bottom: 8px; }
+  canvas { background: #0d0d0d; border-radius: 4px; border: 1px solid #333; }
+  .legend { display: flex; gap: 16px; font-size: 0.8em; margin-top: 8px; }
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .stats { display: flex; gap: 30px; margin-top: 12px; font-size: 0.9em; }
+  .stat-label { color: #888; font-size: 0.75em; }
+  .stat-value { font-size: 1.3em; font-weight: 600; }
+  input[type=checkbox] { margin-right: 6px; }
+  .chart-title { font-size: 0.8em; color: #999; margin-bottom: 6px; }
+  .backup-btn {
+    background: #444; margin-top: 0; padding: 8px 16px; font-size: 0.85em;
+  }
+  .backup-btn:hover { background: #555; }
+  #backupList { margin-top: 12px; font-size: 0.85em; }
+  .backup-item {
+    display: flex; justify-content: space-between; padding: 6px 0;
+    border-bottom: 1px solid #262626; color: #bbb;
+  }
+  .backup-item:last-child { border-bottom: none; }
+  .backup-size { color: #666; font-size: 0.85em; }
+  #backupMsg { font-size: 0.85em; margin-top: 8px; min-height: 1.2em; color: #9cdcfe; }
+</style>
+</head>
+<body>
+
+<h1>Hand Sign CNN Trainer</h1>
+<div class="subtitle">30x40 IR frames &middot; classes 0-5 &middot; simple 2-conv CNN</div>
+
+<div class="panel">
+  <div id="datasetInfo">Checking dataset...</div>
+
+  <div class="row">
+    <div>
+      <label>Epochs</label>
+      <input type="number" id="epochs" value="20" min="1" max="200">
+    </div>
+    <div>
+      <label>Batch size</label>
+      <input type="number" id="batchSize" value="32" min="1" max="256">
+    </div>
+    <div>
+      <label>Learning rate</label>
+      <input type="number" id="lr" value="0.001" step="0.0001" min="0.00001">
+    </div>
+  </div>
+
+  <label style="margin-top:14px;">
+    <input type="checkbox" id="augment" checked>
+    Use light augmentation (small rotation/shift)
+  </label>
+
+  <button id="startBtn" onclick="startTraining()">Start Training</button>
+  <div id="status"></div>
+</div>
+
+<div class="panel">
+  <div class="chart-title">Loss (watch this for flatlining)</div>
+  <canvas id="lossChart" width="680" height="240"></canvas>
+  <div class="legend">
+    <span><span class="dot" style="background:#3a7bd5"></span> Train Loss</span>
+    <span><span class="dot" style="background:#e0a800"></span> Val Loss</span>
+  </div>
+
+  <div class="chart-title" style="margin-top:20px;">Accuracy</div>
+  <canvas id="accChart" width="680" height="200"></canvas>
+  <div class="legend">
+    <span><span class="dot" style="background:#4caf50"></span> Train Acc</span>
+    <span><span class="dot" style="background:#ff6b81"></span> Val Acc</span>
+  </div>
+
+  <div class="stats">
+    <div>
+      <div class="stat-label">Epoch</div>
+      <div class="stat-value" id="statEpoch">-</div>
+    </div>
+    <div>
+      <div class="stat-label">Val Accuracy</div>
+      <div class="stat-value" id="statValAcc">-</div>
+    </div>
+    <div>
+      <div class="stat-label">Val Loss</div>
+      <div class="stat-value" id="statValLoss">-</div>
+    </div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="chart-title" style="margin-bottom:10px;">Model Backups</div>
+  <button class="backup-btn" onclick="saveBackup()">Save Backup Now</button>
+  <div id="backupMsg"></div>
+  <div id="backupList">Loading backups...</div>
+</div>
+
+<script>
+let polling = null;
+
+async function loadDatasetInfo() {
+  const res = await fetch('/dataset_info');
+  const data = await res.json();
+  const el = document.getElementById('datasetInfo');
+  if (data.ok) {
+    const parts = Object.entries(data.counts).map(([k, v]) => `${k}: ${v}`).join('  &middot;  ');
+    el.innerHTML = `Total frames: <b>${data.total}</b> &nbsp;|&nbsp; ${parts}`;
+  } else {
+    el.innerHTML = `<span style="color:#ff6b6b">No dataset found. Put frames in data/&lt;class_name&gt;/ folders.</span>`;
+  }
+}
+
+async function startTraining() {
+  const epochs = parseInt(document.getElementById('epochs').value);
+  const batch_size = parseInt(document.getElementById('batchSize').value);
+  const lr = parseFloat(document.getElementById('lr').value);
+  const augment = document.getElementById('augment').checked;
+
+  const btn = document.getElementById('startBtn');
+  btn.disabled = true;
+  btn.textContent = 'Training...';
+
+  await fetch('/start_training', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({epochs, batch_size, lr, augment})
+  });
+
+  if (polling) clearInterval(polling);
+  polling = setInterval(pollStatus, 500);
+}
+
+async function pollStatus() {
+  const res = await fetch('/status');
+  const data = await res.json();
+
+  document.getElementById('status').textContent = data.message || '';
+
+  if (data.history && data.history.length > 0) {
+    drawLossChart(data.history);
+    drawAccChart(data.history);
+    const last = data.history[data.history.length - 1];
+    document.getElementById('statEpoch').textContent = `${last.epoch}/${data.total_epochs}`;
+    document.getElementById('statValAcc').textContent = (last.val_acc * 100).toFixed(1) + '%';
+    document.getElementById('statValLoss').textContent = last.val_loss.toFixed(3);
+  }
+
+  if (data.status === 'done' || data.status === 'error') {
+    clearInterval(polling);
+    const btn = document.getElementById('startBtn');
+    btn.disabled = false;
+    btn.textContent = 'Start Training';
+    if (data.status === 'error') {
+      document.getElementById('status').style.color = '#ff6b6b';
+    } else {
+      document.getElementById('status').style.color = '#9cdcfe';
+    }
+    loadBackups(); // auto-backup happened server-side, refresh the list
+  }
+}
+
+function drawGrid(ctx, W, H, padding, yLabels, yLabelFormat) {
+  ctx.strokeStyle = '#242424';
+  ctx.fillStyle = '#666';
+  ctx.font = '10px sans-serif';
+  ctx.lineWidth = 1;
+  const rows = 4;
+  for (let i = 0; i <= rows; i++) {
+    const y = padding * 0.5 + (H - padding * 1.5) * (i / rows);
+    ctx.beginPath();
+    ctx.moveTo(padding, y);
+    ctx.lineTo(W - padding * 0.5, y);
+    ctx.stroke();
+    const val = yLabels.max - (yLabels.max - yLabels.min) * (i / rows);
+    ctx.fillText(yLabelFormat(val), 4, y + 3);
+  }
+}
+
+function drawLossChart(history) {
+  const canvas = document.getElementById('lossChart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const padding = 40;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const epochs = history.map(h => h.epoch);
+  const maxEpoch = Math.max(...epochs, 1);
+  const allLosses = history.flatMap(h => [h.train_loss, h.val_loss]);
+  // Small fixed floor on range so a genuinely flat line still reads as flat,
+  // not stretched to fill the chart.
+  const maxLoss = Math.max(...allLosses, 0.05) * 1.15;
+
+  drawGrid(ctx, W, H, padding, {min: 0, max: maxLoss}, v => v.toFixed(2));
+
+  function xPos(epoch) {
+    return padding + (epoch - 1) / Math.max(maxEpoch - 1, 1) * (W - padding * 1.5);
+  }
+  function yPos(loss) {
+    return H - padding - (loss / maxLoss) * (H - padding * 1.5);
+  }
+
+  ctx.fillStyle = '#666';
+  ctx.font = '11px sans-serif';
+  ctx.fillText('epoch', W - 50, H - 10);
+
+  function drawLine(key, color) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    history.forEach((h, i) => {
+      const x = xPos(h.epoch);
+      const y = yPos(h[key]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  drawLine('train_loss', '#3a7bd5');
+  drawLine('val_loss', '#e0a800');
+}
+
+function drawAccChart(history) {
+  const canvas = document.getElementById('accChart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const padding = 40;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const epochs = history.map(h => h.epoch);
+  const maxEpoch = Math.max(...epochs, 1);
+
+  drawGrid(ctx, W, H, padding, {min: 0, max: 1}, v => (v * 100).toFixed(0) + '%');
+
+  function xPos(epoch) {
+    return padding + (epoch - 1) / Math.max(maxEpoch - 1, 1) * (W - padding * 1.5);
+  }
+  function yPos(acc) {
+    return H - padding - acc * (H - padding * 1.5);
+  }
+
+  ctx.fillStyle = '#666';
+  ctx.font = '11px sans-serif';
+  ctx.fillText('epoch', W - 50, H - 10);
+
+  function drawLine(key, color) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    history.forEach((h, i) => {
+      const x = xPos(h.epoch);
+      const y = yPos(h[key]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  drawLine('train_acc', '#4caf50');
+  drawLine('val_acc', '#ff6b81');
+}
+
+async function saveBackup() {
+  const msgEl = document.getElementById('backupMsg');
+  msgEl.textContent = 'Saving...';
+  const res = await fetch('/backup', {method: 'POST'});
+  const data = await res.json();
+  if (data.ok) {
+    msgEl.style.color = '#9cdcfe';
+    msgEl.textContent = `Saved: ${data.filename}`;
+    loadBackups();
+  } else {
+    msgEl.style.color = '#ff6b6b';
+    msgEl.textContent = data.message || 'Backup failed';
+  }
+}
+
+async function loadBackups() {
+  const res = await fetch('/backups');
+  const data = await res.json();
+  const el = document.getElementById('backupList');
+  if (!data.backups || data.backups.length === 0) {
+    el.innerHTML = '<div style="color:#666;">No backups yet.</div>';
+    return;
+  }
+  el.innerHTML = data.backups.map(b =>
+    `<div class="backup-item"><span>${b.filename}</span><span class="backup-size">${b.size_kb} KB</span></div>`
+  ).join('');
+}
+
+loadBackups();
+loadDatasetInfo();
+</script>
+
+</body>
+</html>
